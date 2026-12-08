@@ -52,6 +52,9 @@ Sample PEI files for testing against this parser come from
 [juhele/opengeodata](https://github.com/juhele/opengeodata), by Jan Helebrant
 (jan.helebrant@suro.cz).
 
+## AI use note
+Claude Code Sonnet 5 has been used to write the parser.
+
 ## License
 
 MIT - see [LICENSE](LICENSE).
