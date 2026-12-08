@@ -65,14 +65,22 @@ class Field:
     name: str
     count: int                 # 'Array': element count ('as': string length)
     dtype: str                 # key of STRUCT_TYPES, or 'as'
-    const: Optional[float]     # multiplication constant (None for 'as')
+    const: Optional[float]     # multiplication constant (None for 'as'/'fl'/'db')
     offset: Optional[float]    # additive offset (None for 'as')
-    decimals: int              # decimal places to round to, derived from 'const'
+    decimals: int              # decimal places to round to
     unit: str
 
     @property
     def is_string(self) -> bool:
         return self.dtype == "as"
+
+    @property
+    def is_float_type(self) -> bool:
+        """'fl'/'db' values are already physical floats/doubles, not integer
+        counts - per the header spec, their 'Const' column means a decimal-digit
+        display precision rather than a multiplication constant.
+        """
+        return self.dtype in ("fl", "db")
 
     @property
     def column_names(self) -> List[str]:
@@ -100,6 +108,16 @@ def _decimals_from_const(const_text: str) -> int:
         exponent = Decimal(const_text).as_tuple().exponent
         return max(0, -exponent)
     except InvalidOperation:
+        return 0
+
+
+def _decimal_digit_count(const_text: str) -> int:
+    """Parse a 'dec.digits' count - the header spec's meaning of the 'Const'
+    column for 'fl'/'db' fields (a display precision, not a multiplier).
+    """
+    try:
+        return max(0, int(round(float(const_text))))
+    except ValueError:
         return 0
 
 
@@ -133,14 +151,21 @@ def parse_header(raw: bytes) -> Tuple[str, List[Field], int]:
         parts += [""] * (7 - len(parts))
         name, count, dtype, const, offset, unit, _comment = (p.strip() for p in parts)
         is_string = dtype == "as"
+        is_float_type = dtype in ("fl", "db")
+        if is_string:
+            decimals = 0
+        elif is_float_type:
+            decimals = _decimal_digit_count(const)
+        else:
+            decimals = _decimals_from_const(const)
         fields.append(
             Field(
                 name=name,
                 count=int(count),
                 dtype=dtype,
-                const=None if is_string else float(const),
+                const=None if (is_string or is_float_type) else float(const),
                 offset=None if is_string else float(offset),
-                decimals=0 if is_string else _decimals_from_const(const),
+                decimals=decimals,
                 unit=unit,
             )
         )
@@ -152,8 +177,11 @@ def parse_header(raw: bytes) -> Tuple[str, List[Field], int]:
 def decode_record(raw_values: Tuple, fields: List[Field]) -> List[Cell]:
     """Expand one struct.unpack() result into output row cells.
 
-    Numeric fields are scaled as `raw * const + offset`; string fields are
-    decoded and have their fixed-width padding (spaces/NULs) stripped.
+    Integer-backed numeric fields are scaled as `raw * const + offset`.
+    'fl'/'db' fields are already physical floats/doubles, so they're only
+    offset and rounded to their declared decimal-digit precision, never
+    multiplied or collapsed to int. String fields are decoded and have
+    their fixed-width padding (spaces/NULs) stripped.
     """
     row: List[Cell] = []
     pos = 0
@@ -162,6 +190,11 @@ def decode_record(raw_values: Tuple, fields: List[Field]) -> List[Cell]:
             text = raw_values[pos].decode("latin-1", errors="replace")
             row.append(text.strip(" \x00"))
             pos += 1
+        elif field.is_float_type:
+            for _ in range(field.count):
+                value = raw_values[pos] + field.offset
+                row.append(round(value, field.decimals))
+                pos += 1
         else:
             for _ in range(field.count):
                 value = raw_values[pos] * field.const + field.offset
